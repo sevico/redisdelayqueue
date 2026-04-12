@@ -24,4 +24,5 @@ var (
 	nackScript    = mustLoadScript("nack.lua")
 	reapScript    = mustLoadScript("reap.lua")
 	replayScript  = mustLoadScript("replay.lua")
+	cleanScript   = mustLoadScript("clean.lua")
 )

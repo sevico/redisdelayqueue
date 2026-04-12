@@ -35,10 +35,12 @@ func (q *Queue) ListDead(ctx context.Context, offset, limit int64) ([]*Job, erro
 func (q *Queue) ReplayDead(ctx context.Context, id string) error {
 	jobKey := q.jobKey(id)
 	now := time.Now().UnixMilli()
+	ttlSeconds := int64(q.opts.DeadTTL.Seconds())
 
 	result, err := replayScript.Run(ctx, q.client,
 		[]string{q.deadKey, q.pendingKey, jobKey},
 		strconv.FormatInt(now, 10),
+		strconv.FormatInt(ttlSeconds, 10),
 	).Int()
 	if err != nil {
 		return err
@@ -52,27 +54,12 @@ func (q *Queue) ReplayDead(ctx context.Context, id string) error {
 func (q *Queue) CleanDead(ctx context.Context, olderThan time.Duration) (int64, error) {
 	cutoff := time.Now().Add(-olderThan).UnixMilli()
 
-	keys, err := q.client.ZRangeByScore(ctx, q.deadKey, &redisv9.ZRangeBy{
-		Min: "-inf",
-		Max: strconv.FormatInt(cutoff, 10),
-	}).Result()
+	result, err := cleanScript.Run(ctx, q.client,
+		[]string{q.deadKey},
+		strconv.FormatInt(cutoff, 10),
+	).Int64()
 	if err != nil {
 		return 0, err
 	}
-
-	if len(keys) == 0 {
-		return 0, nil
-	}
-
-	pipe := q.client.Pipeline()
-	pipe.ZRemRangeByScore(ctx, q.deadKey, "-inf", strconv.FormatInt(cutoff, 10))
-	for _, jobKey := range keys {
-		pipe.Del(ctx, jobKey)
-	}
-	_, err = pipe.Exec(ctx)
-	if err != nil {
-		return 0, err
-	}
-
-	return int64(len(keys)), nil
+	return result, nil
 }

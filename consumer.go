@@ -36,10 +36,18 @@ func (q *Queue) Consume(ctx context.Context, handler func(*Job) error) error {
 			continue
 		}
 
+		// After fetchOne, check if we should still dispatch. The job is now
+		// in the processing ZSET. If we can't dispatch it, nack it back.
+		// Use ctx.Err() instead of select+default — select with default is
+		// non-deterministic and can skip a ready ctx.Done() channel.
 		q.closeMu.Lock()
-		if q.closed {
+		if q.closed || ctx.Err() != nil {
 			q.closeMu.Unlock()
-			return ErrQueueClosed
+			q.nack(job)
+			if q.closed {
+				return ErrQueueClosed
+			}
+			return q.consumeExitErr(ctx)
 		}
 		q.wg.Add(1)
 		q.closeMu.Unlock()
