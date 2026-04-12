@@ -2,6 +2,7 @@ package redisdelayqueue
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,6 +35,7 @@ func TestFullLifecycle_AddConsumeAck(t *testing.T) {
 		cancel()
 		return nil
 	})
+	q.Close() // wait for in-flight goroutine to finish ack
 
 	require.NotNil(t, received)
 	assert.Equal(t, "lifecycle-1", received.ID)
@@ -185,4 +187,224 @@ func TestFullLifecycle_OutOfOrderArrival(t *testing.T) {
 
 	payload = mr.HGet("test:job:stream:app:name:hls", "payload")
 	assert.Equal(t, `{"event":"cancel"}`, payload)
+}
+
+// T1: Consume exits when Close() is called
+func TestConsume_ExitsOnClose(t *testing.T) {
+	q, _ := setupQueue(t)
+
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		q.Close()
+	}()
+
+	err := q.Consume(context.Background(), func(job *Job) error {
+		return nil
+	})
+	// Close cancels the internal context; Consume may return ErrQueueClosed
+	// or context.Canceled depending on which select branch fires first.
+	assert.Error(t, err)
+}
+
+// T2: Add with negative delay uses DefaultDelay
+func TestAdd_NegativeDelay(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	q, err := New(client, &Options{
+		Prefix:       "test:",
+		DefaultDelay: 10 * time.Second,
+		ReaperInterval: 1 * time.Hour,
+	})
+	require.NoError(t, err)
+	defer q.Close()
+
+	ctx := context.Background()
+	before := time.Now()
+	written, err := q.Add(ctx, &Job{
+		ID:        "neg-delay",
+		Payload:   []byte("test"),
+		Delay:     -5 * time.Second,
+		Timestamp: 1000,
+	})
+	require.NoError(t, err)
+	assert.True(t, written)
+
+	// Score should be ~now + 10s (DefaultDelay), not now - 5s
+	score, err := mr.ZScore("test:pending", "test:job:neg-delay")
+	require.NoError(t, err)
+	expectedMs := float64(before.Add(10 * time.Second).UnixMilli())
+	assert.InDelta(t, expectedMs, score, 2000)
+}
+
+// T3: Multiple reapers running concurrently don't double-process
+func TestReaper_ConcurrentSafety(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	q, err := New(client, &Options{
+		Prefix:            "test:",
+		ProcessingTimeout: 100 * time.Millisecond,
+		MaxRetries:        5,
+		ReaperInterval:    1 * time.Hour,
+		PollInterval:      50 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer q.Close()
+
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+
+	// Place 10 timed-out jobs in processing
+	for i := range 10 {
+		jobID := "concurrent-" + string(rune('a'+i))
+		client.HSet(ctx, "test:job:"+jobID, map[string]any{
+			"payload": "data", "delay": "0", "timestamp": "1000",
+			"retries": "0", "max_retries": "5", "created_at": "1000",
+		})
+		client.ZAdd(ctx, "test:processing", redis.Z{
+			Score: float64(now - 1000), Member: "test:job:" + jobID,
+		})
+	}
+
+	// Run 5 reapers concurrently
+	var totalReaped int64
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			count, _ := q.reap(ctx)
+			atomic.AddInt64(&totalReaped, count)
+		}()
+	}
+	wg.Wait()
+
+	// Each job should be reaped exactly once across all reapers
+	assert.Equal(t, int64(10), totalReaped)
+
+	// All should be in pending (retry), none in processing
+	pendingMembers, _ := mr.ZMembers("test:pending")
+	assert.Len(t, pendingMembers, 10)
+	processingMembers, _ := mr.ZMembers("test:processing")
+	assert.Len(t, processingMembers, 0)
+}
+
+// T4: CleanDead with no expired jobs returns 0
+func TestCleanDead_NoExpired(t *testing.T) {
+	q, _ := setupQueue(t)
+	now := time.Now().UnixMilli()
+
+	seedDeadJob(t, q, "recent-1", now)
+
+	ctx := context.Background()
+	removed, err := q.CleanDead(ctx, 1*time.Hour)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), removed)
+}
+
+// T5: Status transitions through Add -> Consume -> completion
+func TestStatus_LifecycleTransitions(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	q, err := New(client, &Options{
+		Prefix:            "test:",
+		ProcessingTimeout: 30 * time.Second,
+		MaxRetries:        3,
+		ReaperInterval:    1 * time.Hour,
+		PollInterval:      50 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer q.Close()
+
+	ctx := context.Background()
+
+	// Before add: NotFound
+	status, err := q.Status(ctx, "lifecycle-status")
+	require.NoError(t, err)
+	assert.Equal(t, StatusNotFound, status)
+
+	// After add: Pending
+	_, err = q.Add(ctx, &Job{
+		ID: "lifecycle-status", Payload: []byte("data"),
+		Delay: 0, Timestamp: 1000,
+	})
+	require.NoError(t, err)
+	status, err = q.Status(ctx, "lifecycle-status")
+	require.NoError(t, err)
+	assert.Equal(t, StatusPending, status)
+
+	// Consume it: during handler it should be Processing
+	mr.FastForward(1 * time.Second)
+	handlerRunning := make(chan struct{})
+	handlerDone := make(chan struct{})
+
+	go q.Consume(ctx, func(job *Job) error {
+		close(handlerRunning)
+		<-handlerDone
+		return nil
+	})
+
+	select {
+	case <-handlerRunning:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler never started")
+	}
+
+	status, err = q.Status(ctx, "lifecycle-status")
+	require.NoError(t, err)
+	assert.Equal(t, StatusProcessing, status)
+
+	close(handlerDone) // let handler finish (ack)
+	q.Close()          // wait for ack goroutine
+
+	// After ack: NotFound (deleted)
+	status, err = q.Status(ctx, "lifecycle-status")
+	require.NoError(t, err)
+	assert.Equal(t, StatusNotFound, status)
+}
+
+// T6: Handler panic doesn't crash the queue
+func TestConsume_HandlerPanicRecovery(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	q, err := New(client, &Options{
+		Prefix:            "test:",
+		ProcessingTimeout: 30 * time.Second,
+		MaxRetries:        3,
+		ReaperInterval:    1 * time.Hour,
+		PollInterval:      50 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer q.Close()
+
+	ctx := context.Background()
+	_, err = q.Add(ctx, &Job{
+		ID: "panic-job", Payload: []byte("data"),
+		Delay: 0, Timestamp: 1000,
+	})
+	require.NoError(t, err)
+
+	// Add a normal job after the panic one
+	_, err = q.Add(ctx, &Job{
+		ID: "normal-job", Payload: []byte("ok"),
+		Delay: 0, Timestamp: 1001,
+	})
+	require.NoError(t, err)
+	mr.FastForward(1 * time.Second)
+
+	var normalReceived int32
+	consumeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	_ = q.Consume(consumeCtx, func(job *Job) error {
+		if job.ID == "panic-job" {
+			panic("handler exploded!")
+		}
+		atomic.AddInt32(&normalReceived, 1)
+		cancel()
+		return nil
+	})
+	q.Close()
+
+	// The normal job should still have been consumed
+	assert.Equal(t, int32(1), atomic.LoadInt32(&normalReceived))
 }

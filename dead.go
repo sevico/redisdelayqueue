@@ -34,22 +34,19 @@ func (q *Queue) ListDead(ctx context.Context, offset, limit int64) ([]*Job, erro
 
 func (q *Queue) ReplayDead(ctx context.Context, id string) error {
 	jobKey := q.jobKey(id)
+	now := time.Now().UnixMilli()
 
-	removed, err := q.client.ZRem(ctx, q.deadKey, jobKey).Result()
+	result, err := replayScript.Run(ctx, q.client,
+		[]string{q.deadKey, q.pendingKey, jobKey},
+		strconv.FormatInt(now, 10),
+	).Int()
 	if err != nil {
 		return err
 	}
-	if removed == 0 {
+	if result == 0 {
 		return ErrNotInDead
 	}
-
-	q.client.HSet(ctx, jobKey, "retries", "0")
-
-	now := time.Now().UnixMilli()
-	return q.client.ZAdd(ctx, q.pendingKey, redisv9.Z{
-		Score:  float64(now),
-		Member: jobKey,
-	}).Err()
+	return nil
 }
 
 func (q *Queue) CleanDead(ctx context.Context, olderThan time.Duration) (int64, error) {

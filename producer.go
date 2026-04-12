@@ -24,7 +24,7 @@ func (q *Queue) Add(ctx context.Context, job *Job) (bool, error) {
 	}
 
 	result, err := addScript.Run(ctx, q.client,
-		[]string{q.pendingKey, q.jobKey(job.ID)},
+		[]string{q.pendingKey, q.jobKey(job.ID), q.processingKey, q.deadKey},
 		job.Payload,
 		strconv.FormatInt(deadlineMs, 10),
 		strconv.FormatInt(job.Timestamp, 10),

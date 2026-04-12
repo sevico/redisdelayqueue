@@ -21,5 +21,7 @@ var (
 	addScript     = mustLoadScript("add.lua")
 	consumeScript = mustLoadScript("consume.lua")
 	ackScript     = mustLoadScript("ack.lua")
+	nackScript    = mustLoadScript("nack.lua")
 	reapScript    = mustLoadScript("reap.lua")
+	replayScript  = mustLoadScript("replay.lua")
 )

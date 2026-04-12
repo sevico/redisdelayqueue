@@ -22,23 +22,66 @@ func (q *Queue) Consume(ctx context.Context, handler func(*Job) error) error {
 		job, err := q.fetchOne(ctx)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return err
+				return q.consumeExitErr(ctx)
 			}
-			time.Sleep(q.opts.PollInterval)
+			if !q.pollSleep(ctx) {
+				return q.consumeExitErr(ctx)
+			}
 			continue
 		}
 		if job == nil {
-			time.Sleep(q.opts.PollInterval)
+			if !q.pollSleep(ctx) {
+				return q.consumeExitErr(ctx)
+			}
 			continue
 		}
 
-		q.wg.Add(1)
-		if herr := handler(job); herr != nil {
-			q.nack(job)
-		} else {
-			q.ack(job)
+		q.closeMu.Lock()
+		if q.closed {
+			q.closeMu.Unlock()
+			return ErrQueueClosed
 		}
-		q.wg.Done()
+		q.wg.Add(1)
+		q.closeMu.Unlock()
+
+		go func() {
+			defer q.wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					q.nack(job)
+				}
+			}()
+			if herr := handler(job); herr != nil {
+				q.nack(job)
+			} else {
+				q.ack(job)
+			}
+		}()
+	}
+}
+
+func (q *Queue) consumeExitErr(ctx context.Context) error {
+	select {
+	case <-q.ctx.Done():
+		return ErrQueueClosed
+	default:
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return ErrQueueClosed
+}
+
+func (q *Queue) pollSleep(ctx context.Context) bool {
+	timer := time.NewTimer(q.opts.PollInterval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-q.ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -94,29 +137,21 @@ func (q *Queue) loadJob(ctx context.Context, jobKey string) (*Job, error) {
 	return job, nil
 }
 
-func (q *Queue) ack(job *Job) {
+func (q *Queue) ack(job *Job) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	ackScript.Run(ctx, q.client, []string{q.processingKey, q.jobKey(job.ID)})
+	return ackScript.Run(ctx, q.client, []string{q.processingKey, q.jobKey(job.ID)}).Err()
 }
 
-func (q *Queue) nack(job *Job) {
+func (q *Queue) nack(job *Job) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	now := time.Now().UnixMilli()
-	q.client.ZRem(ctx, q.processingKey, q.jobKey(job.ID))
-	retries, _ := q.client.HIncrBy(ctx, q.jobKey(job.ID), "retries", 1).Result()
-
-	if int(retries) > q.opts.MaxRetries {
-		q.client.ZAdd(ctx, q.deadKey, redisv9.Z{
-			Score:  float64(now),
-			Member: q.jobKey(job.ID),
-		})
-	} else {
-		q.client.ZAdd(ctx, q.pendingKey, redisv9.Z{
-			Score:  float64(now),
-			Member: q.jobKey(job.ID),
-		})
-	}
+	_, err := nackScript.Run(ctx, q.client,
+		[]string{q.processingKey, q.pendingKey, q.deadKey, q.jobKey(job.ID)},
+		strconv.Itoa(q.opts.MaxRetries),
+		strconv.FormatInt(now, 10),
+	).Int()
+	return err
 }

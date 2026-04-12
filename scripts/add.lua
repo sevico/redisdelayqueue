@@ -1,5 +1,7 @@
-local pendingKey = KEYS[1]
-local jobKey     = KEYS[2]
+local pendingKey    = KEYS[1]
+local jobKey        = KEYS[2]
+local processingKey = KEYS[3]
+local deadKey       = KEYS[4]
 
 local payload    = ARGV[1]
 local delay      = tonumber(ARGV[2])
@@ -21,5 +23,7 @@ redis.call('HSET', jobKey,
     'max_retries', maxRetries,
     'created_at',  createdAt)
 redis.call('EXPIRE', jobKey, ttl)
+redis.call('ZREM', processingKey, jobKey)
+redis.call('ZREM', deadKey, jobKey)
 redis.call('ZADD', pendingKey, delay, jobKey)
 return 1

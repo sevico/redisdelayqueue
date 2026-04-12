@@ -35,6 +35,7 @@ func TestConsume_BasicDelivery(t *testing.T) {
 		return nil
 	})
 	assert.ErrorIs(t, err, context.Canceled)
+	q.Close() // wait for in-flight goroutine to finish ack
 	require.NotNil(t, received)
 	assert.Equal(t, "job-1", received.ID)
 	assert.Equal(t, []byte("hello"), received.Payload)
