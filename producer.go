@@ -22,6 +22,12 @@ func (q *Queue) Add(ctx context.Context, job *Job) (bool, error) {
 	if ttlSeconds <= 0 {
 		ttlSeconds = 604800
 	}
+	// TTL must be at least delay + DeadTTL so the hash survives until the job
+	// is consumed and has time to go through retries and dead letter.
+	delaySeconds := int64(job.Delay.Seconds())
+	if delaySeconds > 0 {
+		ttlSeconds = delaySeconds + ttlSeconds
+	}
 
 	result, err := addScript.Run(ctx, q.client,
 		[]string{q.pendingKey, q.jobKey(job.ID), q.processingKey, q.deadKey},

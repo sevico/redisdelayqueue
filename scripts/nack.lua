@@ -11,6 +11,12 @@ if removed == 0 then
     return 0
 end
 
+-- If the hash expired (TTL), just drop the orphaned ZSET member.
+local exists = redis.call('EXISTS', jobKey)
+if exists == 0 then
+    return 0
+end
+
 local retries = redis.call('HINCRBY', jobKey, 'retries', 1)
 if retries > maxRetries then
     redis.call('ZADD', deadKey, now, jobKey)

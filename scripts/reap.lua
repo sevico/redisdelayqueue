@@ -10,11 +10,17 @@ local count = 0
 
 for i, jobKey in ipairs(timedOut) do
     redis.call('ZREM', processingKey, jobKey)
-    local retries = redis.call('HINCRBY', jobKey, 'retries', 1)
-    if retries <= maxRetries then
-        redis.call('ZADD', pendingKey, now, jobKey)
-    else
-        redis.call('ZADD', deadKey, now, jobKey)
+
+    -- Check if the job hash still exists (it may have expired via TTL).
+    -- If it doesn't exist, just drop the orphaned ZSET member.
+    local exists = redis.call('EXISTS', jobKey)
+    if exists == 1 then
+        local retries = redis.call('HINCRBY', jobKey, 'retries', 1)
+        if retries > maxRetries then
+            redis.call('ZADD', deadKey, now, jobKey)
+        else
+            redis.call('ZADD', pendingKey, now, jobKey)
+        end
     end
     count = count + 1
 end

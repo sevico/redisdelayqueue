@@ -107,7 +107,17 @@ func (q *Queue) fetchOne(ctx context.Context) (*Job, error) {
 		return nil, nil
 	}
 
-	return q.loadJob(ctx, jobKey)
+	job, err := q.loadJob(ctx, jobKey)
+	if err != nil {
+		return nil, err
+	}
+	// If the hash expired (TTL) but the ZSET member remained, clean up the
+	// orphaned member from the processing ZSET so it doesn't stay forever.
+	if job == nil {
+		q.client.ZRem(ctx, q.processingKey, jobKey)
+		return nil, nil
+	}
+	return job, nil
 }
 
 func (q *Queue) loadJob(ctx context.Context, jobKey string) (*Job, error) {
